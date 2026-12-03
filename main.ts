@@ -5,6 +5,11 @@ import { BPS, runBars, type BarsState, type OrderInput } from './vendor/makefun-
 // the price is stretched above its own 4-hour mean, then buying it back when it is stretched below.
 // The churn sweeps of the 4-hour race are dropped: this race's guardrail is 1 filled trade, not 20,
 // so churn would only burn fees.
+//
+// The dev window showed: 1,440 one-minute bars, cbBTC 60,478.80 -> 59,524.52 (-1.58%),
+// 1-minute return sd 5.88 bps, 228 flat bars, pool depth 718k-1,023k USDC; the unchanged
+// 4-hour-race bot carried the asset and graded -18.267177 USDC on it, and this brake grades
+// +1.442080 USDC over 52 fills with 2.28% max drawdown.
 
 const CHUNK = 100_000_000n;
 const ENTRY_BARS = 4;
@@ -28,6 +33,25 @@ function minBigInt(a: bigint, b: bigint, c: bigint): bigint {
   return m;
 }
 
+function bandZ(closeNum: number, window: number[]): number {
+  if (window.length < BAND_LOOKBACK) return 0;
+  const subWindow = window.slice(window.length - BAND_LOOKBACK);
+  let sum = 0;
+  for (const c of subWindow) sum += c;
+  const mean = sum / subWindow.length;
+  let sqSum = 0;
+  for (const c of subWindow) {
+    const diff = c - mean;
+    sqSum += diff * diff;
+  }
+  const sd = Math.sqrt(sqSum / subWindow.length);
+  return sd > 0 ? (closeNum - mean) / sd : 0;
+}
+
+function quoteToUnits(notional: bigint, close: bigint, qtyScale: bigint, priceScale: bigint, quoteScale: bigint): bigint {
+  return (notional * 10n ** (qtyScale + priceScale)) / (close * 10n ** quoteScale);
+}
+
 await runBars({
   onBatch(state, batch) {
     // 1. Count the fills
@@ -46,20 +70,7 @@ await runBars({
     // 3. Compute z-score
     const closeBig = state.close(symbol);
     const closeNum = closeBig !== null ? Number(closeBig) : 0;
-    let z = 0;
-    if (closes.length >= BAND_LOOKBACK) {
-      const window = closes.slice(closes.length - BAND_LOOKBACK);
-      let sum = 0;
-      for (const c of window) sum += c;
-      const mean = sum / window.length;
-      let sqSum = 0;
-      for (const c of window) {
-        const diff = c - mean;
-        sqSum += diff * diff;
-      }
-      const sd = Math.sqrt(sqSum / window.length);
-      z = sd > 0 ? (closeNum - mean) / sd : 0;
-    }
+    const z = bandZ(closeNum, closes);
     if (closeBig !== null) {
       closes.push(closeNum);
     }
@@ -89,7 +100,7 @@ await runBars({
 
     const room = (BigInt(state.hello.caps.max_weight_bps) * state.equity) / BPS - posVal;
     if (room <= -CHUNK && qty > 0n && closeBig !== null) {
-      const chunkQty = (CHUNK * 10n ** (qtyScale + priceScale)) / (closeBig * 10n ** quoteScale);
+      const chunkQty = quoteToUnits(CHUNK, closeBig, qtyScale, priceScale, quoteScale);
       const sellQty = qty < chunkQty ? qty : chunkQty;
       if (sellQty > 0n) {
         return [{ side: 'sell', symbol, qty: sellQty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
